@@ -1,15 +1,29 @@
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Optional, List
 import sqlite3
 import os
 
-app = FastAPI(title="SchoolOS API", version="1.0.1")
+app = FastAPI(title="SchoolOS API", version="1.0.2")
 
-# Token comes from Render Environment Variable
+# ---- Security (Bearer token) ----
+bearer_scheme = HTTPBearer(auto_error=False)
+
 APP_TOKEN = os.getenv("APP_TOKEN", "")
 
-# ---------- Database ----------
+def require_token(creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)):
+    # creds contains: scheme="Bearer", credentials="<token>"
+    if creds is None or creds.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+
+    if not APP_TOKEN:
+        raise HTTPException(status_code=500, detail="Server misconfigured: APP_TOKEN not set")
+
+    if creds.credentials != APP_TOKEN:
+        raise HTTPException(status_code=403, detail="Invalid token")
+
+# ---- Database ----
 def db():
     conn = sqlite3.connect("schoolos.db")
     conn.row_factory = sqlite3.Row
@@ -49,29 +63,12 @@ def init_db():
     conn.commit()
     conn.close()
 
-# ---------- Auth ----------
-def require_token(auth_header: Optional[str]):
-    # auth_header must look like: "Bearer xxxxx"
-    if not auth_header:
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-
-    if not auth_header.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-
-    token = auth_header.split(" ", 1)[1].strip()
-
-    if not APP_TOKEN:
-        raise HTTPException(status_code=500, detail="Server misconfigured: APP_TOKEN not set")
-
-    if token != APP_TOKEN:
-        raise HTTPException(status_code=403, detail="Invalid token")
-
-# ---------- Health ----------
+# ---- Health ----
 @app.get("/health")
 def health():
     return {"ok": True}
 
-# ---------- Models ----------
+# ---- Models ----
 class StudentCreate(BaseModel):
     full_name: str
     admission_no: str
@@ -79,7 +76,7 @@ class StudentCreate(BaseModel):
 
 class AttendanceSessionCreate(BaseModel):
     class_id: str
-    date: str  # "YYYY-MM-DD"
+    date: str  # YYYY-MM-DD
 
 class AttendanceRecord(BaseModel):
     student_id: int
@@ -90,14 +87,9 @@ class AttendanceSubmit(BaseModel):
     session_id: int
     records: List[AttendanceRecord]
 
-# ---------- Endpoints ----------
-@app.post("/students")
-def create_student(
-    payload: StudentCreate,
-    Authorization: Optional[str] = Header(None)  # <-- EXACT header name
-):
-    require_token(Authorization)
-
+# ---- Endpoints (protected) ----
+@app.post("/students", dependencies=[Depends(require_token)])
+def create_student(payload: StudentCreate):
     conn = db()
     cur = conn.cursor()
     try:
@@ -111,34 +103,22 @@ def create_student(
         raise HTTPException(status_code=409, detail="admission_no already exists")
     finally:
         conn.close()
-
     return {"id": sid, **payload.model_dump()}
 
-@app.get("/students")
-def list_students(
-    class_id: Optional[str] = None,
-    Authorization: Optional[str] = Header(None)  # <-- EXACT header name
-):
-    require_token(Authorization)
-
+@app.get("/students", dependencies=[Depends(require_token)])
+def list_students(class_id: Optional[str] = None):
     conn = db()
     cur = conn.cursor()
     if class_id:
         cur.execute("SELECT * FROM students WHERE class_id = ?", (class_id,))
     else:
         cur.execute("SELECT * FROM students")
-
     rows = [dict(r) for r in cur.fetchall()]
     conn.close()
     return rows
 
-@app.post("/attendance/sessions")
-def create_attendance_session(
-    payload: AttendanceSessionCreate,
-    Authorization: Optional[str] = Header(None)  # <-- EXACT header name
-):
-    require_token(Authorization)
-
+@app.post("/attendance/sessions", dependencies=[Depends(require_token)])
+def create_attendance_session(payload: AttendanceSessionCreate):
     conn = db()
     cur = conn.cursor()
     cur.execute(
@@ -148,26 +128,17 @@ def create_attendance_session(
     conn.commit()
     session_id = cur.lastrowid
     conn.close()
-
     return {"session_id": session_id}
 
-@app.post("/attendance/records")
-def submit_attendance(
-    payload: AttendanceSubmit,
-    Authorization: Optional[str] = Header(None)  # <-- EXACT header name
-):
-    require_token(Authorization)
-
+@app.post("/attendance/records", dependencies=[Depends(require_token)])
+def submit_attendance(payload: AttendanceSubmit):
     conn = db()
     cur = conn.cursor()
-
     for r in payload.records:
         cur.execute(
             "INSERT INTO attendance_records(session_id, student_id, status, reason) VALUES(?,?,?,?)",
             (payload.session_id, r.student_id, r.status, r.reason),
         )
-
     conn.commit()
     conn.close()
-
     return {"saved": len(payload.records)}
